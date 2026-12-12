@@ -1,0 +1,16 @@
+# The app's own files. These are personal, never upload them.
+nexus_login.json
+settings.json
+installed.json
+games.json
+backups/
+turned_off/
+removed_mods/
+cache/
+links/
+
+# Made by build_exe.bat. The .exe goes on the Releases page instead.
+build/
+dist/
+*.spec
+__pycache__/
