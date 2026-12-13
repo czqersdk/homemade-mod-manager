@@ -31,6 +31,12 @@ from datetime import datetime
 from pathlib import Path
 
 FROZEN = bool(getattr(sys, "frozen", False))  # running as the .exe
+if FROZEN:
+    # A browser opened from here passes these on when it starts the app for a link. The app would
+    # then look for its files in this window's temporary folder, which is gone once it closes.
+    for _name in [n for n in os.environ if n.startswith("_PYI_")]:
+        del os.environ[_name]
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
 PROGRAM = Path(sys.executable if FROZEN else __file__).resolve()
 
 
@@ -51,7 +57,7 @@ CACHE_DIR = APP_DIR / "cache"
 LINKS_DIR = APP_DIR / "links"
 LOGIN_FILE = APP_DIR / "nexus_login.json"
 GAMES_FILE = APP_DIR / "games.json"
-VERSION = "3.2"
+VERSION = "3.2.1"
 APP_NAME = "Homemade Mod Manager"
 
 NEW = "New"
@@ -1481,7 +1487,6 @@ def relaunch_as_admin(link=""):
     run = ctypes.windll.shell32.ShellExecuteW
     run.restype = ctypes.c_void_p
     args = ([] if FROZEN else [str(PROGRAM)]) + ["--elevated"] + ([link] if link else [])
-    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # the .exe must unpack itself again
     return (run(None, "runas", windowless_python(), subprocess.list2cmdline(args),
                 str(APP_DIR), 1) or 0) > 32
 
