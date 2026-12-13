@@ -51,7 +51,7 @@ CACHE_DIR = APP_DIR / "cache"
 LINKS_DIR = APP_DIR / "links"
 LOGIN_FILE = APP_DIR / "nexus_login.json"
 GAMES_FILE = APP_DIR / "games.json"
-VERSION = "3.1"
+VERSION = "3.2"
 APP_NAME = "Homemade Mod Manager"
 
 NEW = "New"
@@ -1449,7 +1449,7 @@ def load_settings():
                 "watch_folder": user_folder("{374DE290-123F-4565-9164-39C4925E467B}", "Downloads"), "winrar": "",
                 "auto_watch": False, "auto_install": False, "interval": 5,
                 "check_updates": True, "adult": False, "show_log": True,
-                "nxm_previous": "", "geometry": "", "game": CYBERPUNK, "game_folders": {}}
+                "nxm_previous": "", "ror2mm_previous": "", "geometry": "", "game": CYBERPUNK, "game_folders": {}}
     try:
         saved = load_json(SETTINGS_FILE, {})
         settings.update({k: v for k, v in saved.items()
@@ -1810,52 +1810,80 @@ def short_number(n):
     return str(n)
 
 
-# ------------------------------------------------ "Mod Manager Download" links
+# ------------------------------------------------------ links from the websites
 
-NXM_KEY = r"Software\Classes\nxm"
-SAFE_LINK = re.compile(r"nxm://[\w.\-/?=&%+~]+", re.I | re.A)  # what may reach another program
+CLASSES = r"Software\Classes"
+NXM, THUNDER_LINK = "nxm", "ror2mm"  # "Mod manager download" on Nexus, "Install with App" on Thunderstore
+SAFE_LINK = re.compile(r"(?:nxm|ror2mm)://[\w.\-/?=&%+~]+", re.I | re.A)  # what may reach another program
 
 
-def nxm_command():
-    """The program Windows starts for nxm:// links."""
+def link_command(scheme=NXM):
+    """The program Windows starts for nxm:// or ror2mm:// links."""
     try:
-        return winreg.QueryValue(winreg.HKEY_CURRENT_USER, NXM_KEY + r"\shell\open\command")
+        return winreg.QueryValue(winreg.HKEY_CURRENT_USER, rf"{CLASSES}\{scheme}\shell\open\command")
     except OSError:
         return ""
 
 
-def own_nxm_command():
+def own_link_command():
     if FROZEN:
         return f'"{PROGRAM}" "%1"'
     return f'"{windowless_python()}" "{PROGRAM}" "%1"'
 
 
-def handles_links():
-    return nxm_command().lower() == own_nxm_command().lower()
+def handles_links(scheme=NXM):
+    return link_command(scheme).lower() == own_link_command().lower()
 
 
-def set_nxm_command(command):
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, NXM_KEY) as key:
-        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:NXM Protocol")
+def set_link_command(command, scheme=NXM):
+    base = rf"{CLASSES}\{scheme}"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base) as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:NXM Protocol" if scheme == NXM else f"URL:{scheme}")
         winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
-    winreg.SetValue(winreg.HKEY_CURRENT_USER, NXM_KEY + r"\shell\open\command", winreg.REG_SZ, command)
+    winreg.SetValue(winreg.HKEY_CURRENT_USER, base + r"\shell\open\command", winreg.REG_SZ, command)
 
 
-def take_links(settings):
-    """Become the handler for Nexus links, remembering the program that had them before."""
-    if not handles_links():
-        settings["nxm_previous"] = nxm_command()
-        set_nxm_command(own_nxm_command())
+def take_links(settings, scheme=NXM):
+    """Become the handler for these links, remembering the program that had them before."""
+    if not handles_links(scheme):
+        settings[scheme + "_previous"] = link_command(scheme)
+        set_link_command(own_link_command(), scheme)
 
 
-def give_links_back(settings):
-    if not handles_links():
+def thunder_manager(previous):
+    """The manager that gets Thunderstore links back. A portable r2modman registers a temporary
+    copy of itself that is gone later, so look for an installed one then."""
+    program = re.match(r'"([^"]+)"|(\S+)', previous)
+    if program and os.path.isfile(program[1] or program[2]):
+        return previous
+    local = os.environ.get("LOCALAPPDATA", "")
+    for spot in (r"Programs\r2modman\r2modman.exe", r"Gale\gale.exe"):
+        if local and os.path.isfile(os.path.join(local, spot)):
+            return f'"{os.path.join(local, spot)}" "%1"'
+    return ""
+
+
+def give_links_back(settings, scheme=NXM):
+    if not handles_links(scheme):
         return  # another program took over in the meantime, leave it alone
-    if settings["nxm_previous"]:
-        set_nxm_command(settings["nxm_previous"])
-    else:
-        for sub in (r"\shell\open\command", r"\shell\open", r"\shell", ""):
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, NXM_KEY + sub)
+    previous = settings[scheme + "_previous"]
+    if scheme == THUNDER_LINK:
+        previous = thunder_manager(previous)
+    if previous:
+        set_link_command(previous, scheme)
+        return
+    for sub in (r"\shell\open\command", r"\shell\open", r"\shell", r"\DefaultIcon", ""):
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf"{CLASSES}\{scheme}{sub}")
+        except FileNotFoundError:
+            pass
+
+
+def parse_thunder_link(link):
+    """Read ror2mm://v1/install/thunderstore.io/Author/Mod/1.0.0/ as (mod, version), or None."""
+    m = re.fullmatch(r"ror2mm://v1/install/(?:[\w-]+\.)?thunderstore\.io/([\w.]+)/(\w+)/(\d+\.\d+\.\d+)/?",
+                     link, re.I | re.A)
+    return (f"{m[1]}-{m[2]}", m[3]) if m else None
 
 
 def parse_link(link):
@@ -2465,6 +2493,11 @@ class Thunderstore:
     def latest(self, mod_id):
         return self.get(f"/api/experimental/package/{self.path(mod_id)}/")["latest"]
 
+    def communities(self, mod_id):
+        """The games a mod is listed for. Links from the website don't say which one."""
+        found = self.get(f"/api/experimental/package/{self.path(mod_id)}/")
+        return [c["community"] for c in found["community_listings"]]
+
     def updates(self, mods):
         found = {}
         for m in mods:
@@ -2473,7 +2506,7 @@ class Thunderstore:
                 found[m["id"]] = newest
         return found
 
-    def collect(self, mod_id, have, folder, progress, cancelled):
+    def collect(self, mod_id, have, folder, progress, cancelled, version=""):
         """Download a mod and everything it needs. Returns them in the order to install."""
         have = {h.lower() for h in have}
         order, seen = [], set()
@@ -2484,7 +2517,10 @@ class Thunderstore:
             if low in seen or not wanted and (low in have or ready and low in self.game.loaders):
                 return
             seen.add(low)
-            info = self.latest(name)
+            if wanted and version:
+                info = self.get(f"/api/experimental/package/{self.path(name)}/{version}/")
+            else:
+                info = self.latest(name)
             needs = [d.rsplit("-", 1)[0] for d in info["dependencies"]]
             for need in needs:
                 visit(need)
@@ -3713,7 +3749,7 @@ def build_app(first_link=""):
 
         # -- downloading
 
-        def install_package(self, mod_id):
+        def install_package(self, mod_id, version=""):
             """Download a Thunderstore mod with everything it needs, then install it all."""
             if self.downloads:
                 self.log("Another download is still running.")
@@ -3734,7 +3770,7 @@ def build_app(first_link=""):
                 shutil.rmtree(temp, ignore_errors=True)
                 self.log(f"ERROR: {error}")
             self.fetch(self.store.collect, mod_id, have, temp, self.progress_callback(),
-                       self.stop_download, done=done, failed=failed, pool=self.downloader)
+                       self.stop_download, version, done=done, failed=failed, pool=self.downloader)
 
         def install_packages(self, order, off, temp):
             """Runs on the worker. What a mod needs comes before the mod itself."""
@@ -3774,7 +3810,7 @@ def build_app(first_link=""):
                 return
             url = f"{NEXUS_SITE}/{GAME_DOMAIN}/mods/{mod_id}?tab=files&file_id={file_id}"
             if not handles_links():
-                other = nxm_command()
+                other = link_command()
                 note = ("Links for other games will still go to the program that handles them now:\n"
                         + other) if other else "You can turn this off in Settings."
                 if self.dialog("Set up Nexus downloads?",
@@ -3790,7 +3826,10 @@ def build_app(first_link=""):
             webbrowser.open(url)
 
         def open_link(self, link):
-            """Handle a 'Mod manager download' link from the website."""
+            """Handle a 'Mod manager download' or 'Install with App' link from a website."""
+            if link.lower().startswith(THUNDER_LINK + ":"):
+                self.open_thunder_link(link)
+                return
             info = parse_link(link)
             if not info or info["game"] != GAME_DOMAIN:
                 self.log("That Nexus link isn't a Cyberpunk 2077 mod file")
@@ -3807,6 +3846,48 @@ def build_app(first_link=""):
                 self.show_login(lambda: self.open_link(link))
                 return
             self.download(info["mod_id"], info["file_id"], info["key"], info["expires"])
+
+        def open_thunder_link(self, link):
+            """The link only names the mod, so ask Thunderstore which game it's for."""
+            parsed = parse_thunder_link(link)
+            if not parsed:
+                self.log("ERROR: that Thunderstore link isn't a mod this app can install")
+                return
+            mod_id, version = parsed
+            self.deiconify()
+            self.lift()
+            self.log(f"Looking up {mod_id} on Thunderstore ...")
+            self.fetch(Thunderstore(None).communities, mod_id,
+                       done=lambda found: self.install_from_link(mod_id, version, found),
+                       failed=lambda e: self.log(f"ERROR: {mod_id}: {e}"))
+
+        def install_from_link(self, mod_id, version, communities):
+            games = [g for g in self.games if isinstance(g, ThunderGame) and g.id in communities]
+            if not games:
+                names = [g["name"] for g in self.listed["games"] if g["id"] in communities]
+                self.log(f"ERROR: {mod_id} was not installed. " + (
+                    f"It's for {' or '.join(names[:3])}, which wasn't found on this PC. If you have "
+                    "it, pick 'Add a game...' at the top." if names else
+                    "It's for a game this app doesn't support."))
+                return
+            game = games[0]
+            if len(games) > 1:
+                games.sort(key=lambda g: g.id != self.game.id)
+                name = self.choice("Which game?", f"{mod_id} works with more than one of your games. "
+                                   "Where should it go?", [g.name for g in games])
+                if not name:
+                    return
+                game = next(g for g in games if g.name == name)
+
+            def ready():
+                # The mod list has to be loaded first, or mods you already have are downloaded again.
+                if self.downloads or self.working:
+                    self.after(200, ready)
+                elif self.game.id != game.id:
+                    self.switch_game(game.id, ready)
+                else:
+                    self.install_package(mod_id, version)
+            ready()
 
         def download(self, mod_id, file_id, key="", expires=""):
             self.downloads += 1
@@ -3926,16 +4007,19 @@ def build_app(first_link=""):
 
             box = self.panel(page)
             box.grid(row=1, column=0, sticky="ew", pady=(0, 10))
-            self.label(box, "Nexus Mods", size=15, bold=True).grid(row=0, column=0, sticky="w",
+            self.label(box, "Mod sites", size=15, bold=True).grid(row=0, column=0, sticky="w",
                                                                    padx=14, pady=(12, 4))
-            self.link_switch = self.switch(box, "Install from 'Mod manager download' buttons on the website",
+            self.link_switch = self.switch(box, "Install from 'Mod manager download' buttons on Nexus Mods",
                                            handles_links(), self.set_links)
             self.link_switch.grid(row=1, column=0, sticky="w", padx=14, pady=5)
+            self.thunder_switch = self.switch(box, "Install from 'Install with App' buttons on Thunderstore",
+                                              handles_links(THUNDER_LINK), self.set_thunder_links)
+            self.thunder_switch.grid(row=2, column=0, sticky="w", padx=14, pady=5)
             self.switch(box, "Check for mod updates when the app starts", self.settings["check_updates"],
-                        lambda v: self.toggle("check_updates", v)).grid(row=2, column=0, sticky="w",
+                        lambda v: self.toggle("check_updates", v)).grid(row=3, column=0, sticky="w",
                                                                         padx=14, pady=5)
             self.switch(box, "Show adult mods when browsing", self.settings["adult"],
-                        self.set_adult).grid(row=3, column=0, sticky="w", padx=14, pady=(5, 14))
+                        self.set_adult).grid(row=4, column=0, sticky="w", padx=14, pady=(5, 14))
 
             box = self.panel(page)
             box.grid(row=2, column=0, sticky="ew")
@@ -3958,6 +4042,22 @@ def build_app(first_link=""):
                 self.log(f"ERROR: could not change who opens Nexus links: {e}")
             self.save_settings()
             self.link_switch.select() if handles_links() else self.link_switch.deselect()
+
+        def set_thunder_links(self, on):
+            try:
+                if on:
+                    take_links(self.settings, THUNDER_LINK)
+                    self.log("'Install with App' links on Thunderstore now open here")
+                else:
+                    give_links_back(self.settings, THUNDER_LINK)
+                    other = re.search(r"([^\\]+)\.exe", link_command(THUNDER_LINK))
+                    self.log("Thunderstore links " + (f"go to {other[1]} now" if other else
+                                                      "don't open any program now"))
+            except OSError as e:
+                self.log(f"ERROR: could not change who opens Thunderstore links: {e}")
+            self.save_settings()
+            mine = handles_links(THUNDER_LINK)
+            self.thunder_switch.select() if mine else self.thunder_switch.deselect()
 
         def set_adult(self, value):
             self.toggle("adult", value)
@@ -4360,10 +4460,10 @@ def release_lock():
 
 def main():
     APP_DIR.mkdir(parents=True, exist_ok=True)
-    link = next((a for a in sys.argv[1:] if a.lower().startswith("nxm:")), "")
+    link = next((a for a in sys.argv[1:] if a.lower().startswith((NXM + ":", THUNDER_LINK + ":"))), "")
     if link and not SAFE_LINK.fullmatch(link):
         return
-    if link and urllib.parse.urlsplit(link).netloc.lower() != GAME_DOMAIN:
+    if link.lower().startswith(NXM + ":") and urllib.parse.urlsplit(link).netloc.lower() != GAME_DOMAIN:
         pass_link_on(link, load_settings())
         return
     missing = []

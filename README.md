@@ -91,6 +91,13 @@ For free downloads the app has to open "Mod manager download" links. It asks bef
 over. Links for other games still go to the program you used before, and the switch in Settings
 gives everything back.
 
+## Thunderstore website
+
+Turn on **Install from 'Install with App' buttons on Thunderstore** in Settings, and that button
+on the website installs the mod here, along with everything it needs. The app picks the right game
+by itself, and tells you if the game isn't on your PC. It's off until you turn it on. Turning it off
+gives the links back to the manager that had them before.
+
 ## Good to know
 
 - Close the game before changing mods.
