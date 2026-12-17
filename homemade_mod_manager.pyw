@@ -4,12 +4,14 @@ import ctypes
 import ctypes.wintypes
 import hashlib
 import html
+import http.server
 import io
 import json
 import lzma
 import os
 import queue
 import re
+import secrets
 import shutil
 import stat
 import struct
@@ -57,7 +59,7 @@ CACHE_DIR = APP_DIR / "cache"
 LINKS_DIR = APP_DIR / "links"
 LOGIN_FILE = APP_DIR / "nexus_login.json"
 GAMES_FILE = APP_DIR / "games.json"
-VERSION = "3.2.1"
+VERSION = "3.3"
 APP_NAME = "Homemade Mod Manager"
 
 NEW = "New"
@@ -1518,6 +1520,12 @@ def message(text, title=APP_NAME):
 GAME_DOMAIN, GAME_ID = "cyberpunk2077", 3333
 NEXUS_SITE = "https://www.nexusmods.com"
 NEXUS_API = "https://api.nexusmods.com"
+# Logging in through the website (OAuth with PKCE). Nexus Mods gives out the client ID when it
+# registers the app. Until then the button stays hidden and people paste an API key instead.
+OAUTH_CLIENT_ID = ""
+OAUTH_SITE = "https://users.nexusmods.com/oauth"
+OAUTH_PORT = 47823
+OAUTH_REDIRECT = f"http://127.0.0.1:{OAUTH_PORT}/callback"
 MOD_FIELDS = ("modId name summary version author downloads endorsements updatedAt "
               "thumbnailUrl pictureUrl adultContent")
 SORTS = {"Popular this month": ("endorsements", 30), "Most endorsed": ("endorsements", 0),
@@ -1571,21 +1579,37 @@ class Nexus:
         return f"{NEXUS_SITE}/{GAME_DOMAIN}/mods/{mod_id}"
 
     def __init__(self):
-        self.key, self.user = "", None
+        self.key, self.tokens, self.user = "", None, None
+        self.lock = threading.Lock()
         self.opener = urllib.request.build_opener(NoRedirect)
         try:
             saved = load_json(LOGIN_FILE, None)
             if saved:
-                self.key = windows_crypt(base64.b64decode(saved["key"]), False).decode()
+                secret = windows_crypt(base64.b64decode(saved.get("oauth") or saved["key"]), False)
+                if "oauth" in saved:
+                    self.tokens = json.loads(secret)
+                else:
+                    self.key = secret.decode()
                 self.user = saved["user"]
         except (OSError, ValueError, KeyError, TypeError):
-            self.key = ""
+            self.key, self.tokens, self.user = "", None, None
 
-    def request(self, path, body=None, key=None):
+    @property
+    def logged_in(self):
+        return bool(self.key or self.tokens)
+
+    def save_login(self):
+        secret = json.dumps(self.tokens).encode() if self.tokens else self.key.encode()
+        save_json(LOGIN_FILE, {"oauth" if self.tokens else "key":
+                               base64.b64encode(windows_crypt(secret, True)).decode(), "user": self.user})
+
+    def request(self, path, body=None, key=None, token=None):
         headers = {"User-Agent": f"HomemadeModManager/{VERSION}", "Accept": "application/json",
                    "Application-Name": "HomemadeModManager", "Application-Version": VERSION}
         if key:
             headers["apikey"] = key
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         data = None
         if body is not None:
             data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
@@ -1612,6 +1636,12 @@ class Nexus:
         return answer["data"]
 
     def api(self, path):
+        if self.tokens:
+            try:
+                return self.request("/v1/" + path, token=self.access_token())
+            except NotLoggedIn:
+                # Nexus may end a login before its time is up. Try a fresh token once.
+                return self.request("/v1/" + path, token=self.access_token(renew=True))
         if not self.key:
             raise NotLoggedIn("Log in to Nexus Mods first.")
         return self.request("/v1/" + path, key=self.key)
@@ -1623,16 +1653,110 @@ class Nexus:
         if not key or not key.isprintable() or not key.isascii():
             raise InstallError("That doesn't look like an API key.")
         info = self.request("/v1/users/validate.json", key=key)
-        self.key = key
+        self.key, self.tokens = key, None
         self.user = {"name": info["name"], "id": info["user_id"], "avatar": info.get("profile_url"),
                      "premium": bool(info.get("is_premium"))}
-        save_json(LOGIN_FILE, {"key": base64.b64encode(windows_crypt(key.encode(), True)).decode(),
-                               "user": self.user})
+        self.save_login()
         return self.user
 
     def log_out(self):
-        self.key, self.user = "", None
+        self.key, self.tokens, self.user = "", None, None
         LOGIN_FILE.unlink(missing_ok=True)
+
+    # -- logging in on the website
+
+    def token_request(self, fields):
+        """Ask Nexus Mods for tokens. Answers {access_token, refresh_token, expires_in}."""
+        data = urllib.parse.urlencode({"client_id": OAUTH_CLIENT_ID, **fields}).encode()
+        request = urllib.request.Request(OAUTH_SITE + "/token", data, {
+            "User-Agent": f"HomemadeModManager/{VERSION}", "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Application-Name": "HomemadeModManager", "Application-Version": VERSION})
+        try:
+            with self.opener.open(request, timeout=30) as r:
+                answer = json.load(r)
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500:
+                raise NotLoggedIn("Nexus Mods ended the login. Log in again.")
+            raise InstallError(f"Nexus Mods answered with error {e.code}")
+        except (OSError, ValueError) as e:
+            raise InstallError(f"can't reach Nexus Mods ({getattr(e, 'reason', e)})")
+        if not isinstance(answer, dict) or not answer.get("access_token"):
+            raise InstallError("Nexus Mods didn't send a login")
+        return {"access": answer["access_token"],
+                "refresh": answer.get("refresh_token") or (self.tokens or {}).get("refresh", ""),
+                "expires": time.time() + int(answer.get("expires_in") or 3600)}
+
+    def access_token(self, renew=False):
+        with self.lock:  # several downloads and pages may ask at once
+            tokens = self.tokens
+            if not tokens:
+                raise NotLoggedIn("Log in to Nexus Mods first.")
+            if renew or time.time() > tokens["expires"] - 60:
+                try:
+                    self.tokens = self.token_request({"grant_type": "refresh_token",
+                                                      "refresh_token": tokens["refresh"]})
+                except NotLoggedIn:
+                    self.log_out()  # access was taken back on the website
+                    raise
+                self.save_login()
+            return self.tokens["access"]
+
+    def log_in_website(self, cancelled, open_page=webbrowser.open):
+        """Open Nexus Mods in the browser and wait for it to send the login back here."""
+        verifier = secrets.token_urlsafe(64)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        state, answer = secrets.token_urlsafe(24), {}
+
+        class Callback(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                parts = urllib.parse.urlsplit(self.path)
+                query = urllib.parse.parse_qs(parts.query)
+                good = parts.path == "/callback" and query.get("state") == [state]
+                if good and not answer:
+                    answer.update(code=query.get("code", [""])[0], error=query.get("error", [""])[0])
+                text = ("You're logged in. You can close this tab and go back to the mod manager."
+                        if good and answer.get("code") else "The login didn't work. Go back to the "
+                        "mod manager and try again.")
+                body = (f"<!doctype html><meta charset=utf-8><title>Homemade Mod Manager</title>"
+                        f"<body style='background:#131417;color:#e8e6df;font:16px sans-serif;"
+                        f"padding:40px'>{html.escape(text)}").encode()
+                self.send_response(200 if good else 400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        try:
+            server = http.server.HTTPServer(("127.0.0.1", OAUTH_PORT), Callback)
+        except OSError:
+            raise InstallError(f"another program is using port {OAUTH_PORT}, close it and try again")
+        server.timeout = 0.5
+        try:
+            open_page(OAUTH_SITE + "/authorize?" + urllib.parse.urlencode({
+                "client_id": OAUTH_CLIENT_ID, "response_type": "code", "scope": "",
+                "redirect_uri": OAUTH_REDIRECT, "state": state,
+                "code_challenge_method": "S256", "code_challenge": challenge}))
+            end = time.time() + 600
+            while not answer.get("code") and not answer.get("error"):
+                if cancelled.is_set() or time.time() > end:
+                    raise InstallError("The login was stopped.")
+                server.handle_request()
+        finally:
+            server.server_close()
+        if not answer.get("code"):
+            raise InstallError("Nexus Mods didn't allow the login.")
+        tokens = self.token_request({"grant_type": "authorization_code", "code": answer["code"],
+                                     "redirect_uri": OAUTH_REDIRECT, "code_verifier": verifier})
+        info = self.request("/v1/users/validate.json", token=tokens["access"])
+        self.key, self.tokens = "", tokens
+        self.user = {"name": info["name"], "id": info["user_id"], "avatar": info.get("profile_url"),
+                     "premium": bool(info.get("is_premium"))}
+        self.save_login()
+        return self.user
 
     # -- browsing
 
@@ -3941,23 +4065,51 @@ def build_app(first_link=""):
             if self.login_window and self.login_window.winfo_exists():
                 self.login_window.focus_force()
                 return
-            win = self.login_window = self.window("Log in to Nexus Mods", 520, 330)
+            website = bool(OAUTH_CLIENT_ID)
+            shift = 1 if website else 0  # the website login goes above the API key
+            win = self.login_window = self.window("Log in to Nexus Mods", 520, 430 if website else 330)
             win.grid_columnconfigure(0, weight=1)
             self.label(win, "Log in to Nexus Mods", size=18, bold=True).grid(
                 row=0, column=0, sticky="w", padx=20, pady=(18, 6))
-            self.label(win, "Nexus Mods logs apps in with a personal API key instead of your password.\n\n"
+            stop = threading.Event()
+            win.bind("<Destroy>", lambda e: stop.set() if e.widget is win else None)
+            if website:
+                web = ctk.CTkFrame(win, fg_color="transparent")
+                web.grid(row=1, column=0, sticky="ew", padx=20)
+                self.label(web, "Log in on the Nexus Mods website, then allow this app. Your password "
+                                "never comes here.", MUTED, wraplength=480).pack(anchor="w")
+                web_status = self.label(web, "", MUTED, 12, wraplength=480)
+
+                def web_failed(error):
+                    if win.winfo_exists():
+                        web_status.configure(text=str(error), text_color=WARN)
+                        self.enable(web_go, True, primary=True)
+
+                def web_login():
+                    if web_go.cget("state") != "normal":
+                        return
+                    self.enable(web_go, False, primary=True)
+                    web_status.configure(text="Waiting for the website. Allow the app there.",
+                                         text_color=MUTED)
+                    self.fetch(self.nexus.log_in_website, stop, done=done, failed=web_failed)
+                web_go = self.button(web, "Log in with Nexus Mods", web_login, "primary", width=200)
+                web_go.pack(anchor="w", pady=(10, 2))
+                web_status.pack(anchor="w")
+                self.label(web, "Or use a personal API key:", TEXT, bold=True).pack(anchor="w", pady=(12, 0))
+            self.label(win, ("" if website else "Nexus Mods logs apps in with a personal API key "
+                                                "instead of your password.\n\n") +
                             "1. Open the key page and log in on the website.\n"
                             "2. Copy the Personal API Key at the bottom of the page.\n"
                             "3. Paste it here.", MUTED, wraplength=480).grid(
-                row=1, column=0, sticky="w", padx=20)
+                row=1 + shift, column=0, sticky="w", padx=20)
             self.button(win, "Open the key page", lambda: webbrowser.open(
                 f"{NEXUS_SITE}/users/myaccount?tab=api"), width=150).grid(
-                row=2, column=0, sticky="w", padx=20, pady=12)
+                row=2 + shift, column=0, sticky="w", padx=20, pady=12)
             key = self.entry(win, "Personal API key", show="•")
-            key.grid(row=3, column=0, sticky="ew", padx=20)
+            key.grid(row=3 + shift, column=0, sticky="ew", padx=20)
             status = self.label(win, "It's stored encrypted for your Windows account only.", MUTED, 12,
                                 wraplength=480)
-            status.grid(row=4, column=0, sticky="w", padx=20, pady=4)
+            status.grid(row=4 + shift, column=0, sticky="w", padx=20, pady=4)
 
             def failed(error):
                 if win.winfo_exists():
@@ -3979,7 +4131,7 @@ def build_app(first_link=""):
                     status.configure(text="Checking", text_color=MUTED)
                     self.fetch(self.nexus.log_in, key.get(), done=done, failed=failed)
             go = self.button(win, "Log in", submit, "primary", width=100)
-            go.grid(row=5, column=0, sticky="e", padx=20, pady=(4, 16))
+            go.grid(row=5 + shift, column=0, sticky="e", padx=20, pady=(4, 16))
             key.bind("<Return>", submit)
             key.after(200, key.focus_set)
 
